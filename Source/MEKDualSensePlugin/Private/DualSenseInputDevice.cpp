@@ -2,7 +2,12 @@
 #include "DualSensePlugin.h"
 #include "InputCoreTypes.h"
 #include "GenericPlatform/GenericApplicationMessageHandler.h"
-#include "Async/Async.h"
+#include "HAL/Event.h"
+#include "HAL/PlatformProcess.h"
+#include "HAL/RunnableThread.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "Misc/ScopeLock.h"
 
 #if WITH_DUALSENSE
 #include "Windows/AllowWindowsPlatformTypes.h"
@@ -18,9 +23,14 @@ struct FDualSenseInputDevice::FPlatformData
 {
 #if WITH_DUALSENSE
 	DS5W::DeviceContext  DeviceContext;
-	DS5W::DS5OutputState Output;
+	/** The device thread's: what it last sent. */
 	DS5W::DS5OutputState SentOutput;
 	bool bOutputSent = false;
+	/** The game thread's. */
+	DS5W::DS5OutputState Output;
+	/** Between the two, under the lock. */
+	DS5W::DS5InputState  LatestInput;
+	DS5W::DS5OutputState WantedOutput;
 #endif
 };
 
@@ -72,50 +82,46 @@ FDualSenseInputDevice::FDualSenseInputDevice(
 #if WITH_DUALSENSE
 	FMemory::Memzero(&PlatformData->SentOutput, sizeof(PlatformData->SentOutput));
 	FMemory::Memzero(&PlatformData->Output,    sizeof(PlatformData->Output));
-	// TryConnect is NOT called here — DS5W::enumDevices blocks the main thread during startup.
-	// RetryCounter starts at threshold so the first Tick() triggers it after the engine is up.
+	FMemory::Memzero(&PlatformData->LatestInput, sizeof(PlatformData->LatestInput));
+	FMemory::Memzero(&PlatformData->WantedOutput, sizeof(PlatformData->WantedOutput));
+
+	// Without the DLL a DS5W call would crash.
+	// -NoDualSense: an automated run must not be played by a controller lying on the desk.
+	if (!FParse::Param(FCommandLine::Get(), TEXT("NoDualSense")) && FDualSensePluginModule::Get().IsDllLoaded() && FPlatformProcess::SupportsMultithreading())
+	{
+		Wake = FPlatformProcess::GetSynchEventFromPool(false);
+		Thread = FRunnableThread::Create(this, TEXT("MEKDualSense"), 0, TPri_AboveNormal);
+	}
 #endif
 }
 
 FDualSenseInputDevice::~FDualSenseInputDevice()
 {
-	Disconnect();
+	if (Thread)
+	{
+		Thread->Kill(true);      // Stop, and wait: the thread lets go of the controller itself
+		delete Thread;
+	}
+	if (Wake)
+	{
+		FPlatformProcess::ReturnSynchEventToPool(Wake);
+	}
 }
 
 // ─── IInputDevice ─────────────────────────────────────────────────────────────
 
 void FDualSenseInputDevice::Tick(float DeltaTime)
 {
-#if WITH_DUALSENSE
-	if (!bConnected)
-	{
-		if (++RetryCounter >= 120)
-		{
-			RetryCounter = 0;
-			TryConnect();
-		}
-	}
-#endif
 }
 
 void FDualSenseInputDevice::SendControllerEvents()
 {
 #if WITH_DUALSENSE
-	if (!bConnected) return;
-	const double Start = FPlatformTime::Seconds();
+	const bool bNow = bConnected;
+	if (!bNow && !bWasConnected) return;
+	bWasConnected = bNow;
 	ProcessInputState();
-	if (bConnected)
-	{
-		FlushOutputState();
-	}
-	if (PollCount < 600)
-	{
-		PollSeconds += FPlatformTime::Seconds() - Start;
-		if (++PollCount == 600)
-		{
-			UE_LOG(LogTemp, Log, TEXT("MEKDualSensePlugin: a poll takes %.2f ms of the game thread."), PollSeconds / PollCount * 1000.0);
-		}
-	}
+	FlushOutputState();
 #endif
 }
 
@@ -260,52 +266,109 @@ void FDualSenseInputDevice::ResetOutputState()
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
 
-void FDualSenseInputDevice::TryConnect()
+uint32 FDualSenseInputDevice::Run()
 {
 #if WITH_DUALSENSE
-	// If the DLL failed to load at startup, don't even try — DS5W calls would crash.
-	if (!FDualSensePluginModule::Get().IsDllLoaded()) return;
-
-	// Guard against overlapping connection attempts
-	if (bConnecting) return;
-	bConnecting = true;
-
-	// DS5W::enumDevices blocks the calling thread (synchronous HID scan).
-	// Run it on a background thread so the game thread is never stalled.
-	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [this]()
+	bool bLogRest = true;
+	while (!bStopping)
 	{
-		DS5W::DeviceEnumInfo Infos[4];
-		unsigned int Count = 0;
-
-		DS5W_ReturnValue Result = DS5W::enumDevices(Infos, 4, &Count);
-		if (DS5W_FAILED(Result) || Count == 0)
+		if (!bConnected && !TryConnect())
 		{
-			bConnecting = false;
-			return;
+			Wake->Wait(2000);
+			continue;
 		}
 
-		Result = DS5W::initDeviceContext(&Infos[0], &PlatformData->DeviceContext);
-		if (DS5W_FAILED(Result))
+		DS5W::DS5InputState Input;
+		FMemory::Memzero(&Input, sizeof(Input));
+		if (DS5W_FAILED(DS5W::getDeviceInputState(&PlatformData->DeviceContext, &Input)))
 		{
-			UE_LOG(LogTemp, Warning, TEXT("MEKDualSensePlugin: Failed to init device context (code %d)"), (int32)Result);
-			bConnecting = false;
-			return;
+			Disconnect();
+			continue;
 		}
 
-		bConnected = true;
-		bConnecting = false;
-		UE_LOG(LogTemp, Log, TEXT("MEKDualSensePlugin: DualSense connected."));
-	});
+		DS5W::DS5OutputState Wanted;
+		{
+			FScopeLock Scope(&Lock);
+			PlatformData->LatestInput = Input;
+			Wanted = PlatformData->WantedOutput;
+		}
+
+		if (bLogRest)
+		{
+			// Past the dead zone (12 of 127) while nobody touches it, a stick is worn and turns the view by itself.
+			bLogRest = false;
+			UE_LOG(LogTemp, Log, TEXT("MEKDualSensePlugin: sticks at first read: left %d %d, right %d %d."),
+				(int32)Input.leftStick.x, (int32)Input.leftStick.y, (int32)Input.rightStick.x, (int32)Input.rightStick.y);
+		}
+
+		// Only what changed: a write waits for the device too.
+		if (!PlatformData->bOutputSent || FMemory::Memcmp(&Wanted, &PlatformData->SentOutput, sizeof(Wanted)) != 0)
+		{
+			if (DS5W_FAILED(DS5W::setDeviceOutputState(&PlatformData->DeviceContext, &Wanted)))
+			{
+				Disconnect();
+				continue;
+			}
+			FMemory::Memcpy(&PlatformData->SentOutput, &Wanted, sizeof(Wanted));
+			PlatformData->bOutputSent = true;
+		}
+
+		// The read waits for a report by itself; this is for a driver that answers at once.
+		FPlatformProcess::Sleep(0.001f);
+	}
+	Disconnect();
+#endif
+	return 0;
+}
+
+void FDualSenseInputDevice::Stop()
+{
+	bStopping = true;
+	if (Wake)
+	{
+		Wake->Trigger();
+	}
+}
+
+bool FDualSenseInputDevice::TryConnect()
+{
+#if WITH_DUALSENSE
+	DS5W::DeviceEnumInfo Infos[4];
+	unsigned int Count = 0;
+	DS5W_ReturnValue Result = DS5W::enumDevices(Infos, 4, &Count);
+	if (DS5W_FAILED(Result) || Count == 0)
+	{
+		return false;
+	}
+
+	Result = DS5W::initDeviceContext(&Infos[0], &PlatformData->DeviceContext);
+	if (DS5W_FAILED(Result))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("MEKDualSensePlugin: Failed to init device context (code %d)"), (int32)Result);
+		return false;
+	}
+
+	PlatformData->bOutputSent = false;
+	bConnected = true;
+	UE_LOG(LogTemp, Log, TEXT("MEKDualSensePlugin: DualSense connected."));
+	return true;
+#else
+	return false;
 #endif
 }
 
+/** On the device thread only. */
 void FDualSenseInputDevice::Disconnect()
 {
 #if WITH_DUALSENSE
 	if (bConnected)
 	{
-		PlatformData->bOutputSent = false;
-		bConnected = false; // clear first so Tick/SendControllerEvents stop using the context
+		bConnected = false;
+		{
+			// Empty, so the game thread lets go of whatever was held.
+			FScopeLock Scope(&Lock);
+			FMemory::Memzero(&PlatformData->LatestInput, sizeof(PlatformData->LatestInput));
+		}
 		DS5W::freeDeviceContext(&PlatformData->DeviceContext);
 		UE_LOG(LogTemp, Log, TEXT("MEKDualSensePlugin: DualSense disconnected."));
 	}
@@ -316,12 +379,9 @@ void FDualSenseInputDevice::ProcessInputState()
 {
 #if WITH_DUALSENSE
 	DS5W::DS5InputState Input;
-	FMemory::Memzero(&Input, sizeof(Input));
-	if (DS5W_FAILED(DS5W::getDeviceInputState(&PlatformData->DeviceContext, &Input)))
 	{
-		// Go on with an empty state, so nothing stays held after the cable is pulled.
-		FMemory::Memzero(&Input, sizeof(Input));
-		Disconnect();
+		FScopeLock Scope(&Lock);
+		Input = PlatformData->LatestInput;
 	}
 
 	// Resolve UE5 5.1+ platform user and device IDs
@@ -446,18 +506,9 @@ void FDualSenseInputDevice::SendButton(bool bDown, const FName& KeyName, FPlatfo
 void FDualSenseInputDevice::FlushOutputState()
 {
 #if WITH_DUALSENSE
-	// Only what changed: a write waits for the device.
-	if (!PlatformData->bOutputSent || FMemory::Memcmp(&PlatformData->Output, &PlatformData->SentOutput, sizeof(PlatformData->Output)) != 0)
 	{
-		if (DS5W_FAILED(DS5W::setDeviceOutputState(&PlatformData->DeviceContext, &PlatformData->Output)))
-		{
-			Disconnect();
-		}
-		else
-		{
-			FMemory::Memcpy(&PlatformData->SentOutput, &PlatformData->Output, sizeof(PlatformData->Output));
-			PlatformData->bOutputSent = true;
-		}
+		FScopeLock Scope(&Lock);
+		PlatformData->WantedOutput = PlatformData->Output;
 	}
 	// Clear one-shot rumble so it doesn't latch
 	PlatformData->Output.leftRumble  = 0;

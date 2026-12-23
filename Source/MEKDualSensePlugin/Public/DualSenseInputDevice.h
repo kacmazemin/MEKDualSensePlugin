@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "HAL/Runnable.h"
 #include "IInputDevice.h"
 #include "GenericPlatform/GenericApplicationMessageHandler.h"
 
@@ -44,7 +45,12 @@ struct MEKDUALSENSEPLUGIN_API FDualSenseKeys
 	static const FKey DualSense_GyroZ;
 };
 
-class MEKDUALSENSEPLUGIN_API FDualSenseInputDevice : public IInputDevice
+/**
+ * DS5W reads and writes on the thread that calls it, and a read waits for the controller's next report: 2 ms of a frame.
+ * So one thread of its own finds the controller, reads it and writes to it; the game thread takes the last state read
+ * and leaves the output wanted.
+ */
+class MEKDUALSENSEPLUGIN_API FDualSenseInputDevice : public IInputDevice, private FRunnable
 {
 public:
 	FDualSenseInputDevice(const TSharedRef<FGenericApplicationMessageHandler>& InMessageHandler);
@@ -67,7 +73,11 @@ public:
 	void ResetOutputState();
 
 private:
-	void TryConnect();
+	// FRunnable
+	virtual uint32 Run() override;
+	virtual void Stop() override;
+
+	bool TryConnect();
 	void Disconnect();
 	void ProcessInputState();
 	/** Presses, releases and repeats, as XInput sends them. */
@@ -76,15 +86,16 @@ private:
 
 	TSharedRef<FGenericApplicationMessageHandler> MessageHandler;
 	FThreadSafeBool bConnected;
-	FThreadSafeBool bConnecting;
-	int32 RetryCounter = 120;
+	FThreadSafeBool bStopping;
+	/** Whether the game thread has seen it connected, so that losing it releases what was held. */
+	bool bWasConnected = false;
+	class FRunnableThread* Thread = nullptr;
+	class FEvent* Wake = nullptr;
+	/** Over the state and the output the two threads hand each other. */
+	FCriticalSection Lock;
 
 	/** The buttons held now, each with the time of its next repeat. */
 	TMap<FName, double> HeldButtons;
-
-	/** How long polling takes, logged once: DS5W reads and writes on the calling thread. */
-	double PollSeconds = 0.0;
-	int32 PollCount = 0;
 	static const int32 ControllerIndex = 0;
 
 	// DS5W platform types are hidden here to keep Windows headers out of this file
