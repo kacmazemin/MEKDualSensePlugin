@@ -27,6 +27,11 @@ void FDualSensePluginModule::StartupModule()
 		DllHandle = FPlatformProcess::GetDllHandle(*DllPath);
 		if (DllHandle == nullptr)
 		{
+			// A packaged game has it beside the exe (RuntimeDependencies), not in the plugin.
+			DllHandle = FPlatformProcess::GetDllHandle(TEXT("DS5W_x64.dll"));
+		}
+		if (DllHandle == nullptr)
+		{
 			UE_LOG(LogTemp, Error,
 				TEXT("MEKDualSensePlugin: Failed to load DS5W_x64.dll from '%s'. "
 				     "Make sure the file exists in ThirdParty/DualSenseWindows/lib/Win64/."),

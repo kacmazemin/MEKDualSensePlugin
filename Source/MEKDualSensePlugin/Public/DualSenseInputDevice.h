@@ -70,12 +70,21 @@ private:
 	void TryConnect();
 	void Disconnect();
 	void ProcessInputState();
+	/** Presses, releases and repeats, as XInput sends them. */
+	void SendButton(bool bDown, const FName& KeyName, FPlatformUserId User, FInputDeviceId Device);
 	void FlushOutputState();
 
 	TSharedRef<FGenericApplicationMessageHandler> MessageHandler;
 	FThreadSafeBool bConnected;
 	FThreadSafeBool bConnecting;
 	int32 RetryCounter = 120;
+
+	/** The buttons held now, each with the time of its next repeat. */
+	TMap<FName, double> HeldButtons;
+
+	/** How long polling takes, logged once: DS5W reads and writes on the calling thread. */
+	double PollSeconds = 0.0;
+	int32 PollCount = 0;
 	static const int32 ControllerIndex = 0;
 
 	// DS5W platform types are hidden here to keep Windows headers out of this file

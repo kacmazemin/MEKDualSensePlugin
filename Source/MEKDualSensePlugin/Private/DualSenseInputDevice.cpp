@@ -18,8 +18,9 @@ struct FDualSenseInputDevice::FPlatformData
 {
 #if WITH_DUALSENSE
 	DS5W::DeviceContext  DeviceContext;
-	DS5W::DS5InputState  PrevInput;
 	DS5W::DS5OutputState Output;
+	DS5W::DS5OutputState SentOutput;
+	bool bOutputSent = false;
 #endif
 };
 
@@ -69,7 +70,7 @@ FDualSenseInputDevice::FDualSenseInputDevice(
 		FKeyDetails::GamepadKey | FKeyDetails::Axis1D));
 
 #if WITH_DUALSENSE
-	FMemory::Memzero(&PlatformData->PrevInput, sizeof(PlatformData->PrevInput));
+	FMemory::Memzero(&PlatformData->SentOutput, sizeof(PlatformData->SentOutput));
 	FMemory::Memzero(&PlatformData->Output,    sizeof(PlatformData->Output));
 	// TryConnect is NOT called here — DS5W::enumDevices blocks the main thread during startup.
 	// RetryCounter starts at threshold so the first Tick() triggers it after the engine is up.
@@ -101,8 +102,20 @@ void FDualSenseInputDevice::SendControllerEvents()
 {
 #if WITH_DUALSENSE
 	if (!bConnected) return;
+	const double Start = FPlatformTime::Seconds();
 	ProcessInputState();
-	FlushOutputState();
+	if (bConnected)
+	{
+		FlushOutputState();
+	}
+	if (PollCount < 600)
+	{
+		PollSeconds += FPlatformTime::Seconds() - Start;
+		if (++PollCount == 600)
+		{
+			UE_LOG(LogTemp, Log, TEXT("MEKDualSensePlugin: a poll takes %.2f ms of the game thread."), PollSeconds / PollCount * 1000.0);
+		}
+	}
 #endif
 }
 
@@ -291,6 +304,7 @@ void FDualSenseInputDevice::Disconnect()
 #if WITH_DUALSENSE
 	if (bConnected)
 	{
+		PlatformData->bOutputSent = false;
 		bConnected = false; // clear first so Tick/SendControllerEvents stop using the context
 		DS5W::freeDeviceContext(&PlatformData->DeviceContext);
 		UE_LOG(LogTemp, Log, TEXT("MEKDualSensePlugin: DualSense disconnected."));
@@ -302,10 +316,12 @@ void FDualSenseInputDevice::ProcessInputState()
 {
 #if WITH_DUALSENSE
 	DS5W::DS5InputState Input;
+	FMemory::Memzero(&Input, sizeof(Input));
 	if (DS5W_FAILED(DS5W::getDeviceInputState(&PlatformData->DeviceContext, &Input)))
 	{
+		// Go on with an empty state, so nothing stays held after the cable is pulled.
+		FMemory::Memzero(&Input, sizeof(Input));
 		Disconnect();
-		return;
 	}
 
 	// Resolve UE5 5.1+ platform user and device IDs
@@ -355,52 +371,93 @@ void FDualSenseInputDevice::ProcessInputState()
 		static_cast<float>(Input.touchPoint1.y) / 2048.f);
 
 	// ── Button helper ─────────────────────────────────────────────────────────
-	auto SendButton = [&](bool bCurrent, bool bPrev, const FName& KeyName)
+	auto Send = [&](bool bDown, const FName& KeyName)
 	{
-		if      (bCurrent && !bPrev) MessageHandler->OnControllerButtonPressed( KeyName, PlatformUserId, DeviceId, false);
-		else if (!bCurrent && bPrev) MessageHandler->OnControllerButtonReleased(KeyName, PlatformUserId, DeviceId, false);
+		SendButton(bDown, KeyName, PlatformUserId, DeviceId);
 	};
 
-	DS5W::DS5InputState& Prev = PlatformData->PrevInput;
+	// ── Sticks as buttons (Gamepad_LeftStick_Up and so on), at the threshold XInput uses ─────────────
+	constexpr int32 LeftStickButton  = 7849 / 256;
+	constexpr int32 RightStickButton = 8689 / 256;
+	Send(Input.leftStick.y  >  LeftStickButton,  FGamepadKeyNames::LeftStickUp);
+	Send(Input.leftStick.y  < -LeftStickButton,  FGamepadKeyNames::LeftStickDown);
+	Send(Input.leftStick.x  < -LeftStickButton,  FGamepadKeyNames::LeftStickLeft);
+	Send(Input.leftStick.x  >  LeftStickButton,  FGamepadKeyNames::LeftStickRight);
+	Send(Input.rightStick.y >  RightStickButton, FGamepadKeyNames::RightStickUp);
+	Send(Input.rightStick.y < -RightStickButton, FGamepadKeyNames::RightStickDown);
+	Send(Input.rightStick.x < -RightStickButton, FGamepadKeyNames::RightStickLeft);
+	Send(Input.rightStick.x >  RightStickButton, FGamepadKeyNames::RightStickRight);
 
 	// ── Face buttons (upper nibble of buttonsAndDpad) ─────────────────────────
-	SendButton(Input.buttonsAndDpad & DS5W_ISTATE_BTX_CROSS,    Prev.buttonsAndDpad & DS5W_ISTATE_BTX_CROSS,    FGamepadKeyNames::FaceButtonBottom);
-	SendButton(Input.buttonsAndDpad & DS5W_ISTATE_BTX_CIRCLE,   Prev.buttonsAndDpad & DS5W_ISTATE_BTX_CIRCLE,   FGamepadKeyNames::FaceButtonRight);
-	SendButton(Input.buttonsAndDpad & DS5W_ISTATE_BTX_SQUARE,   Prev.buttonsAndDpad & DS5W_ISTATE_BTX_SQUARE,   FGamepadKeyNames::FaceButtonLeft);
-	SendButton(Input.buttonsAndDpad & DS5W_ISTATE_BTX_TRIANGLE, Prev.buttonsAndDpad & DS5W_ISTATE_BTX_TRIANGLE, FGamepadKeyNames::FaceButtonTop);
+	Send(Input.buttonsAndDpad & DS5W_ISTATE_BTX_CROSS, FGamepadKeyNames::FaceButtonBottom);
+	Send(Input.buttonsAndDpad & DS5W_ISTATE_BTX_CIRCLE, FGamepadKeyNames::FaceButtonRight);
+	Send(Input.buttonsAndDpad & DS5W_ISTATE_BTX_SQUARE, FGamepadKeyNames::FaceButtonLeft);
+	Send(Input.buttonsAndDpad & DS5W_ISTATE_BTX_TRIANGLE, FGamepadKeyNames::FaceButtonTop);
 
 	// ── D-Pad (lower nibble of buttonsAndDpad) ────────────────────────────────
-	SendButton(Input.buttonsAndDpad & DS5W_ISTATE_DPAD_LEFT,  Prev.buttonsAndDpad & DS5W_ISTATE_DPAD_LEFT,  FGamepadKeyNames::DPadLeft);
-	SendButton(Input.buttonsAndDpad & DS5W_ISTATE_DPAD_RIGHT, Prev.buttonsAndDpad & DS5W_ISTATE_DPAD_RIGHT, FGamepadKeyNames::DPadRight);
-	SendButton(Input.buttonsAndDpad & DS5W_ISTATE_DPAD_UP,    Prev.buttonsAndDpad & DS5W_ISTATE_DPAD_UP,    FGamepadKeyNames::DPadUp);
-	SendButton(Input.buttonsAndDpad & DS5W_ISTATE_DPAD_DOWN,  Prev.buttonsAndDpad & DS5W_ISTATE_DPAD_DOWN,  FGamepadKeyNames::DPadDown);
+	Send(Input.buttonsAndDpad & DS5W_ISTATE_DPAD_LEFT, FGamepadKeyNames::DPadLeft);
+	Send(Input.buttonsAndDpad & DS5W_ISTATE_DPAD_RIGHT, FGamepadKeyNames::DPadRight);
+	Send(Input.buttonsAndDpad & DS5W_ISTATE_DPAD_UP, FGamepadKeyNames::DPadUp);
+	Send(Input.buttonsAndDpad & DS5W_ISTATE_DPAD_DOWN, FGamepadKeyNames::DPadDown);
 
 	// ── Shoulders / trigger clicks (buttonsA) ─────────────────────────────────
-	SendButton(Input.buttonsA & DS5W_ISTATE_BTN_A_LEFT_BUMPER,   Prev.buttonsA & DS5W_ISTATE_BTN_A_LEFT_BUMPER,   FGamepadKeyNames::LeftShoulder);
-	SendButton(Input.buttonsA & DS5W_ISTATE_BTN_A_RIGHT_BUMPER,  Prev.buttonsA & DS5W_ISTATE_BTN_A_RIGHT_BUMPER,  FGamepadKeyNames::RightShoulder);
-	SendButton(Input.buttonsA & DS5W_ISTATE_BTN_A_LEFT_TRIGGER,  Prev.buttonsA & DS5W_ISTATE_BTN_A_LEFT_TRIGGER,  FGamepadKeyNames::LeftTriggerThreshold);
-	SendButton(Input.buttonsA & DS5W_ISTATE_BTN_A_RIGHT_TRIGGER, Prev.buttonsA & DS5W_ISTATE_BTN_A_RIGHT_TRIGGER, FGamepadKeyNames::RightTriggerThreshold);
+	Send(Input.buttonsA & DS5W_ISTATE_BTN_A_LEFT_BUMPER, FGamepadKeyNames::LeftShoulder);
+	Send(Input.buttonsA & DS5W_ISTATE_BTN_A_RIGHT_BUMPER, FGamepadKeyNames::RightShoulder);
+	Send(Input.buttonsA & DS5W_ISTATE_BTN_A_LEFT_TRIGGER, FGamepadKeyNames::LeftTriggerThreshold);
+	Send(Input.buttonsA & DS5W_ISTATE_BTN_A_RIGHT_TRIGGER, FGamepadKeyNames::RightTriggerThreshold);
 
 	// ── Stick clicks (buttonsA) ───────────────────────────────────────────────
-	SendButton(Input.buttonsA & DS5W_ISTATE_BTN_A_LEFT_STICK,  Prev.buttonsA & DS5W_ISTATE_BTN_A_LEFT_STICK,  FGamepadKeyNames::LeftThumb);
-	SendButton(Input.buttonsA & DS5W_ISTATE_BTN_A_RIGHT_STICK, Prev.buttonsA & DS5W_ISTATE_BTN_A_RIGHT_STICK, FGamepadKeyNames::RightThumb);
+	Send(Input.buttonsA & DS5W_ISTATE_BTN_A_LEFT_STICK, FGamepadKeyNames::LeftThumb);
+	Send(Input.buttonsA & DS5W_ISTATE_BTN_A_RIGHT_STICK, FGamepadKeyNames::RightThumb);
 
 	// ── Options / Create / PS / Pad / Mic (buttonsA + buttonsB) ───────────────
-	SendButton(Input.buttonsA & DS5W_ISTATE_BTN_A_MENU,        Prev.buttonsA & DS5W_ISTATE_BTN_A_MENU,        FGamepadKeyNames::SpecialRight); // Options
-	SendButton(Input.buttonsA & DS5W_ISTATE_BTN_A_SELECT,      Prev.buttonsA & DS5W_ISTATE_BTN_A_SELECT,      FGamepadKeyNames::SpecialLeft);  // Create
-	SendButton(Input.buttonsB & DS5W_ISTATE_BTN_B_PAD_BUTTON,  Prev.buttonsB & DS5W_ISTATE_BTN_B_PAD_BUTTON,  FDualSenseKeys::DualSense_TouchpadButton.GetFName());
-	SendButton(Input.buttonsB & DS5W_ISTATE_BTN_B_MIC_BUTTON,  Prev.buttonsB & DS5W_ISTATE_BTN_B_MIC_BUTTON,  FDualSenseKeys::DualSense_MicButton.GetFName());
-
-	Prev = Input;
+	Send(Input.buttonsA & DS5W_ISTATE_BTN_A_MENU, FGamepadKeyNames::SpecialRight); // Options
+	Send(Input.buttonsA & DS5W_ISTATE_BTN_A_SELECT, FGamepadKeyNames::SpecialLeft);  // Create
+	Send(Input.buttonsB & DS5W_ISTATE_BTN_B_PAD_BUTTON, FDualSenseKeys::DualSense_TouchpadButton.GetFName());
+	Send(Input.buttonsB & DS5W_ISTATE_BTN_B_MIC_BUTTON, FDualSenseKeys::DualSense_MicButton.GetFName());
 #endif
+}
+
+void FDualSenseInputDevice::SendButton(bool bDown, const FName& KeyName, FPlatformUserId User, FInputDeviceId Device)
+{
+	// The engine's own defaults for a held pad button.
+	constexpr double FirstRepeatSeconds = 0.2;
+	constexpr double RepeatSeconds = 0.1;
+
+	const double Now = FPlatformTime::Seconds();
+	double* NextRepeat = HeldButtons.Find(KeyName);
+	if (bDown && !NextRepeat)
+	{
+		HeldButtons.Add(KeyName, Now + FirstRepeatSeconds);
+		MessageHandler->OnControllerButtonPressed(KeyName, User, Device, false);
+	}
+	else if (bDown && *NextRepeat <= Now)
+	{
+		*NextRepeat = Now + RepeatSeconds;
+		MessageHandler->OnControllerButtonPressed(KeyName, User, Device, true);
+	}
+	else if (!bDown && NextRepeat)
+	{
+		HeldButtons.Remove(KeyName);
+		MessageHandler->OnControllerButtonReleased(KeyName, User, Device, false);
+	}
 }
 
 void FDualSenseInputDevice::FlushOutputState()
 {
 #if WITH_DUALSENSE
-	if (DS5W_FAILED(DS5W::setDeviceOutputState(&PlatformData->DeviceContext, &PlatformData->Output)))
+	// Only what changed: a write waits for the device.
+	if (!PlatformData->bOutputSent || FMemory::Memcmp(&PlatformData->Output, &PlatformData->SentOutput, sizeof(PlatformData->Output)) != 0)
 	{
-		Disconnect();
+		if (DS5W_FAILED(DS5W::setDeviceOutputState(&PlatformData->DeviceContext, &PlatformData->Output)))
+		{
+			Disconnect();
+		}
+		else
+		{
+			FMemory::Memcpy(&PlatformData->SentOutput, &PlatformData->Output, sizeof(PlatformData->Output));
+			PlatformData->bOutputSent = true;
+		}
 	}
 	// Clear one-shot rumble so it doesn't latch
 	PlatformData->Output.leftRumble  = 0;
